@@ -488,7 +488,7 @@ def render(video: Path, work: Path, out_name: str, srt: Path | None, voice: Path
             shutil.copy2(f, work / "fonts" / f.name)
         style = (f"FontName={SUB_FONT},FontSize=20,Bold=1,PrimaryColour=&H00FFFFFF,OutlineColour=&H00000000,"
                  "BorderStyle=1,Outline=2,Shadow=1,MarginV=28")
-        args += ["-vf", f"subtitles={srt.name}:fontsdir=fonts:force_style='{style}'",
+        args += ["-vf", f"subtitles={srt.name}:fontsdir=fonts:shaping=complex:force_style='{style}'",
                  "-c:v", "libx264", "-preset", "veryfast", "-crf", "23", "-pix_fmt", "yuv420p"]
     else:
         args += ["-c:v", "copy"]

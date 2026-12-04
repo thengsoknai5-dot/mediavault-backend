@@ -3,8 +3,18 @@ FROM python:3.10-slim
 RUN apt-get update && apt-get install -y \
     nodejs \
     npm \
-    ffmpeg \
+    wget \
+    xz-utils \
     && rm -rf /var/lib/apt/lists/*
+
+# Full static ffmpeg build (BtbN). Debian's ffmpeg draws Khmer subtitles with
+# broken letter order (no complex text shaping), this build shapes Khmer correctly.
+RUN wget -q -O /tmp/ff.tar.xz \
+      https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-linux64-gpl.tar.xz \
+    && mkdir /tmp/ff && tar -xJf /tmp/ff.tar.xz -C /tmp/ff --strip-components=1 \
+    && mv /tmp/ff/bin/ffmpeg /tmp/ff/bin/ffprobe /usr/local/bin/ \
+    && rm -rf /tmp/ff /tmp/ff.tar.xz \
+    && ffmpeg -hide_banner -version | head -n 1
 
 WORKDIR /app
 
