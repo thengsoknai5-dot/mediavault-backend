@@ -202,13 +202,44 @@ def translate_segments(segs: list[dict], target: str, src: str, progress: Progre
     return "Google Translate"
 
 
-_GEMINI_MODELS = [m for m in [os.environ.get("GEMINI_MODEL", "").strip(), "gemini-flash-latest",
-                               "gemini-2.5-flash", "gemini-2.0-flash"] if m]
+_GEMINI_MODELS = [m for m in [os.environ.get("GEMINI_MODEL", "").strip(), "gemini-3.8-flash",
+                               "gemini-flash-latest"] if m]
+_gemini_discovered = False
+
+
+def _discover_gemini_models(key: str) -> None:
+    """Ask Google which models this key can use, and add the 'flash' ones (newest first)."""
+    global _gemini_discovered
+    if _gemini_discovered:
+        return
+    _gemini_discovered = True
+    try:
+        req = urllib.request.Request("https://generativelanguage.googleapis.com/v1beta/models?pageSize=200",
+                                     headers={"x-goog-api-key": key})
+        with urllib.request.urlopen(req, timeout=30) as r:
+            models = json.loads(r.read()).get("models", [])
+    except Exception as e:
+        print(f"[gemini] could not list models: {e}", flush=True)
+        return
+
+    def version(name: str) -> float:
+        m = re.search(r"gemini-(\d+(?:\.\d+)?)", name)
+        return float(m[1]) if m else 0.0
+
+    names = [m["name"].split("/", 1)[-1] for m in models
+             if "generateContent" in m.get("supportedGenerationMethods", [])]
+    flash = [n for n in names if "flash" in n and not any(x in n for x in ("image", "tts", "audio", "live", "thinking"))]
+    flash.sort(key=lambda n: (version(n), "lite" not in n, "preview" not in n and "exp" not in n), reverse=True)
+    for n in flash:
+        if n not in _GEMINI_MODELS:
+            _GEMINI_MODELS.append(n)
+    print(f"[gemini] models to try: {_GEMINI_MODELS[:6]}", flush=True)
 
 
 def _gemini_call(prompt: str, key: str) -> str:
     body = json.dumps({"contents": [{"role": "user", "parts": [{"text": prompt}]}],
                        "generationConfig": {"responseMimeType": "application/json", "temperature": 0.3}}).encode()
+    _discover_gemini_models(key)
     last = ""
     for model in list(_GEMINI_MODELS):
         req = urllib.request.Request(
@@ -223,8 +254,13 @@ def _gemini_call(prompt: str, key: str) -> str:
                     _GEMINI_MODELS.insert(0, model)
                 return "".join(p.get("text", "") for p in parts)
             except urllib.error.HTTPError as e:
-                last = f"{model}: HTTP {e.code}: {e.read()[:200]!r}"
+                msg = e.read()[:400].decode("utf-8", "replace")
+                last = f"{model}: HTTP {e.code}: {msg[:200]}"
                 if e.code == 404:
+                    # Google often says which model to use instead: "...use models/gemini-x-flash..."
+                    hint = re.search(r"models/(gemini-[\w.\-]+)", msg.replace(f"models/{model}", ""))
+                    if hint and hint[1] not in _GEMINI_MODELS:
+                        _GEMINI_MODELS.insert(_GEMINI_MODELS.index(model) + 1, hint[1])
                     break                               # model name not available -> try the next one
                 if e.code in (400, 401, 403):
                     raise RuntimeError(f"Gemini key problem: {last}")
