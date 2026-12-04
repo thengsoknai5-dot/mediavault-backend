@@ -18,21 +18,27 @@ from datetime import timedelta
 from pathlib import Path
 from typing import Optional, Dict, Any
 
-from fastapi import FastAPI, HTTPException, BackgroundTasks
+from fastapi import FastAPI, HTTPException, BackgroundTasks, UploadFile, File, Form
 from fastapi.responses import FileResponse
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 
+import translate_pipeline as tp
+
 # ── App setup ──────────────────────────────────────────────────────────────────
-app = FastAPI(title="MediaVault API", version="1.0.0")
+app = FastAPI(title="MediaVault API", version="1.1.0")
 
 app.add_middleware(
     CORSMiddleware,
     allow_origins=[
         "http://localhost:3000",
         "http://127.0.0.1:3000",
+        "http://localhost:4028",
         "https://mediavault4594.builtwithrocket.new",
+        "https://mediavault-ready.vercel.app",
     ],
+    # Vercel preview deployments of this project (browser uploads go straight to this server)
+    allow_origin_regex=r"https://mediavault-ready[\w-]*\.vercel\.app",
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -132,7 +138,9 @@ class TranslateVideoRequest(BaseModel):
     mode: str = "subtitle"          # "subtitle" or "dub"
     target_lang: Optional[str] = "km"
     subtitle_output: Optional[str] = "burn"       # "burn" or "srt" — only used for mode="subtitle"
-    voice: Optional[str] = "km-KH-PisethNeural"   # only used for mode="dub"
+    voice: Optional[str] = None                   # exact edge-tts voice (optional)
+    gender: Optional[str] = None                  # "female" | "male" (used for mode="dub")
+    with_subtitles: Optional[bool] = True         # mode="dub": also burn subtitles into the video
 
 
 # ── Helpers ────────────────────────────────────────────────────────────────────
@@ -215,267 +223,78 @@ def run_download(job_id: str, url: str, ydl_opts: dict):
         jobs[job_id]["filename"] = filename
     except Exception as e:
         jobs[job_id]["status"] = "error"
-        jobs[job_id]["error"] = str(e)
+        jobs[job_id]["error"] = tp.friendly_error(str(e))
 
 
-# ── Translate / Dub pipeline helpers ────────────────────────────────────────
+# ── Translate / Dub pipeline (real work lives in translate_pipeline.py) ────────
 ASSEMBLYAI_API_KEY = os.environ.get("ASSEMBLYAI_API_KEY", "").strip()
-ASSEMBLYAI_BASE = "https://api.assemblyai.com/v2"
+UPLOAD_DIR = DOWNLOAD_DIR / "uploads"
+UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
+WORK_DIR = DOWNLOAD_DIR / "jobs"
+WORK_DIR.mkdir(parents=True, exist_ok=True)
+_translate_lock = threading.Semaphore(1)   # one heavy job at a time (Railway has little RAM/CPU)
 
 
-def extract_audio(video_path: Path) -> Path:
-    audio_path = video_path.with_suffix(".wav")
-    cmd = ["ffmpeg", "-y", "-i", str(video_path), "-vn", "-acodec", "pcm_s16le",
-           "-ar", "16000", "-ac", "1", str(audio_path)]
-    result = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
-    if result.returncode != 0:
-        raise RuntimeError(f"ffmpeg audio extract error: {result.stderr[-500:]}")
-    return audio_path
+def run_translate_job(job_id: str, url: Optional[str], mode: str, target_lang: str, voice: str,
+                      subtitle_output: str = "burn", with_subtitles: bool = True,
+                      local_file: Optional[str] = None, title: str = ""):
+    """Background thread: (download) -> speech-to-text -> translate -> subtitles and/or synced voice."""
+    job = jobs[job_id]
 
+    def progress(stage: str, pct: int):
+        job["stage"] = stage
+        job["progress"] = max(job.get("progress", 0), min(99, int(pct)))
 
-def transcribe_audio(audio_path: Path):
-    """
-    Transcribe using AssemblyAI's cloud API instead of a local Whisper model —
-    this runs on AssemblyAI's servers, so it doesn't compete with the app for
-    Railway's limited container RAM. Returns (segments[{start,end,text}], detected_language).
-    """
-    import requests
-
-    if not ASSEMBLYAI_API_KEY:
-        raise RuntimeError("ASSEMBLYAI_API_KEY is not set — add it in Railway Variables")
-
-    headers = {"authorization": ASSEMBLYAI_API_KEY}
-
-    with open(audio_path, "rb") as f:
-        upload_res = requests.post(f"{ASSEMBLYAI_BASE}/upload", headers=headers, data=f, timeout=300)
-    upload_res.raise_for_status()
-    upload_url = upload_res.json()["upload_url"]
-
-    create_res = requests.post(
-        f"{ASSEMBLYAI_BASE}/transcript",
-        headers=headers,
-        json={"audio_url": upload_url, "language_detection": True},
-        timeout=30,
-    )
-    create_res.raise_for_status()
-    transcript_id = create_res.json()["id"]
-    status_url = f"{ASSEMBLYAI_BASE}/transcript/{transcript_id}"
-
-    data = {}
-    for _ in range(240):  # up to ~20 minutes of polling for long videos
-        poll_res = requests.get(status_url, headers=headers, timeout=30)
-        poll_res.raise_for_status()
-        data = poll_res.json()
-        if data.get("status") == "completed":
-            break
-        if data.get("status") == "error":
-            raise RuntimeError(f"AssemblyAI error: {data.get('error')}")
-        time.sleep(5)
-    else:
-        raise RuntimeError("AssemblyAI transcription timed out")
-
-    detected_lang = data.get("language_code") or "en"
-
-    sentences_res = requests.get(f"{status_url}/sentences", headers=headers, timeout=30)
-    sentences_res.raise_for_status()
-    sentences = sentences_res.json().get("sentences", [])
-
-    segments = [
-        {"start": s["start"] / 1000.0, "end": s["end"] / 1000.0, "text": s["text"].strip()}
-        for s in sentences
-        if s.get("text", "").strip()
-    ]
-    return segments, detected_lang
-
-
-def _looks_like_translate_error(text: str) -> bool:
-    """Detect Google's own rate-limit/error page coming back as if it were a translation."""
-    if not text:
-        return False
-    lowered = text.lower()
-    return (
-        "error 500" in lowered
-        or "that\u2019s an error" in lowered
-        or "that's an error" in lowered
-        or "<html" in lowered
-    )
-
-
-def _translate_one(translator, text: str, retries: int = 3) -> str:
-    for attempt in range(retries):
-        try:
-            result = translator.translate(text)
-            if result and not _looks_like_translate_error(result):
-                return result
-        except Exception:
-            pass
-        time.sleep(1.5 * (attempt + 1))  # back off before retrying
-    return text  # give up — fall back to the original text rather than saving an error page
-
-
-def translate_texts(texts, target_lang="km", source_lang="auto"):
-    """
-    Translate many short lines while avoiding Google Translate's rate limiting.
-    Batches lines together (far fewer HTTP calls than one-per-line) and only
-    falls back to slower one-by-one calls for a batch that didn't come back
-    clean (mismatched line count or an error page).
-    """
-    from deep_translator import GoogleTranslator
-    translator = GoogleTranslator(source=source_lang, target=target_lang)
-
-    SEP = "\n¤¤¤\n"
-    MAX_CHUNK = 3500  # stay well under deep-translator's ~5000 char request limit
-
-    out = [""] * len(texts)
-    indices = [i for i, t in enumerate(texts) if t.strip()]
-    if not indices:
-        return out
-
-    # Group indices into batches that fit under MAX_CHUNK once joined by SEP
-    batches: list[list[int]] = []
-    current: list[int] = []
-    current_len = 0
-    for i in indices:
-        t_len = len(texts[i]) + len(SEP)
-        if current and current_len + t_len > MAX_CHUNK:
-            batches.append(current)
-            current = []
-            current_len = 0
-        current.append(i)
-        current_len += t_len
-    if current:
-        batches.append(current)
-
-    for batch in batches:
-        joined = SEP.join(texts[i] for i in batch)
-        translated_joined = _translate_one(translator, joined)
-        parts = translated_joined.split(SEP)
-
-        if len(parts) == len(batch) and not _looks_like_translate_error(translated_joined):
-            for i, part in zip(batch, parts):
-                out[i] = part.strip()
-        else:
-            # Batch didn't come back clean (Google may have dropped the
-            # separator) — fall back to translating this batch's lines
-            # one at a time, with pacing to avoid tripping the rate limit.
-            for i in batch:
-                out[i] = _translate_one(translator, texts[i])
-                time.sleep(0.8)
-
-        time.sleep(1.0)  # pace requests between batches
-
-    return out
-
-
-def _srt_timestamp(seconds: float) -> str:
-    total_ms = int(seconds * 1000)
-    h = total_ms // 3600000
-    m = (total_ms % 3600000) // 60000
-    s = (total_ms % 60000) // 1000
-    ms = total_ms % 1000
-    return f"{h:02d}:{m:02d}:{s:02d},{ms:03d}"
-
-
-def build_srt(segments, translated_texts, out_path: Path):
-    lines = []
-    for i, (seg, text) in enumerate(zip(segments, translated_texts), start=1):
-        if not text.strip():
-            continue
-        lines.append(str(i))
-        lines.append(f"{_srt_timestamp(seg['start'])} --> {_srt_timestamp(seg['end'])}")
-        lines.append(text)
-        lines.append("")
-    out_path.write_text("\n".join(lines), encoding="utf-8")
-
-
-def burn_subtitles(video_path: Path, srt_path: Path, out_path: Path):
-    escaped = str(srt_path).replace("\\", "/").replace(":", "\\:")
-    cmd = ["ffmpeg", "-y", "-i", str(video_path), "-vf", f"subtitles='{escaped}'",
-           "-c:a", "copy", str(out_path)]
-    result = subprocess.run(cmd, capture_output=True, text=True, timeout=900)
-    if result.returncode != 0:
-        raise RuntimeError(f"ffmpeg subtitle burn error: {result.stderr[-500:]}")
-
-
-async def _tts_save(text: str, out_path: Path, voice: str):
-    import edge_tts
-    communicate = edge_tts.Communicate(text, voice)
-    await communicate.save(str(out_path))
-
-
-def text_to_speech(text: str, out_path: Path, voice: str):
-    asyncio.run(_tts_save(text, out_path, voice))
-
-
-def run_translate_job(job_id: str, url: str, mode: str, target_lang: str, voice: str, subtitle_output: str = "burn"):
-    """Background thread: download -> transcribe -> translate -> subtitle-burn or dub."""
     try:
-        jobs[job_id]["status"] = "downloading"
-        jobs[job_id]["stage"] = "downloading"
-        jobs[job_id]["progress"] = 5
-
-        output_template = str(DOWNLOAD_DIR / "%(title).60B [%(id)s].%(ext)s")
-        ydl_opts = with_cookies({
-            "outtmpl": output_template,
-            "quiet": True,
-            "no_warnings": True,
-            "noplaylist": True,
-            "format": "bv*+ba/b",
-            "merge_output_format": "mp4",
-        })
-        info, video_file = _download_with_fallback(url, ydl_opts)
-        video_path = Path(video_file)
-        jobs[job_id]["title"] = info.get("title", "")
-        jobs[job_id]["progress"] = 30
-
-        jobs[job_id]["stage"] = "extracting_audio"
-        audio_path = extract_audio(video_path)
-        jobs[job_id]["progress"] = 40
-
-        jobs[job_id]["stage"] = "transcribing"
-        segments, detected_lang = transcribe_audio(audio_path)
-        jobs[job_id]["detected_language"] = detected_lang
-        jobs[job_id]["progress"] = 60
-
-        jobs[job_id]["stage"] = "translating"
-        texts = [s["text"] for s in segments]
-        translated = translate_texts(texts, target_lang=target_lang, source_lang="auto")
-        jobs[job_id]["progress"] = 75
-
-        if mode == "dub":
-            jobs[job_id]["stage"] = "generating_speech"
-            full_text = " ".join(t for t in translated if t)
-            dub_audio_path = video_path.with_name(video_path.stem + "_dub_audio.mp3")
-            text_to_speech(full_text, dub_audio_path, voice)
-            jobs[job_id]["progress"] = 88
-
-            jobs[job_id]["stage"] = "merging"
-            out_path = DOWNLOAD_DIR / f"{video_path.stem}_dubbed.mp4"
-            cmd = ["ffmpeg", "-y", "-i", str(video_path), "-i", str(dub_audio_path),
-                   "-c:v", "copy", "-map", "0:v:0", "-map", "1:a:0", "-shortest", str(out_path)]
-            result = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
-            if result.returncode != 0:
-                raise RuntimeError(f"ffmpeg dub merge error: {result.stderr[-500:]}")
-            jobs[job_id]["filename"] = str(out_path)
-        else:
-            srt_path = video_path.with_suffix(".srt")
-            build_srt(segments, translated, srt_path)
-            if subtitle_output == "srt":
-                # Just the subtitle file — pair it with a separately-downloaded video
-                jobs[job_id]["stage"] = "done"
-                jobs[job_id]["filename"] = str(srt_path)
+        job["status"] = "downloading"
+        progress("queued", 1)
+        with _translate_lock:
+            if local_file:
+                video_path = Path(local_file)
+                job["title"] = title or video_path.stem
             else:
-                jobs[job_id]["stage"] = "burning_subtitles"
-                out_path = DOWNLOAD_DIR / f"{video_path.stem}_sub.mp4"
-                burn_subtitles(video_path, srt_path, out_path)
-                jobs[job_id]["filename"] = str(out_path)
+                progress("downloading", 5)
+                ydl_opts = with_cookies({
+                    "outtmpl": str(DOWNLOAD_DIR / "%(title).60B [%(id)s].%(ext)s"),
+                    "quiet": True,
+                    "no_warnings": True,
+                    "noplaylist": True,
+                    # 720p is plenty for subtitles and keeps re-encoding fast on a small server
+                    "format": "bv*[height<=720]+ba/b[height<=720]/bv*+ba/b",
+                    "merge_output_format": "mp4",
+                    "retries": 5,
+                    "socket_timeout": 30,
+                })
+                info, video_file = _download_with_fallback(url, ydl_opts)
+                video_path = Path(video_file)
+                if not video_path.exists():   # merged output may have a different extension
+                    alt = video_path.with_suffix(".mp4")
+                    video_path = alt if alt.exists() else video_path
+                job["title"] = info.get("title", "")
+            progress("downloading", 30)
 
-        jobs[job_id]["status"] = "completed"
-        jobs[job_id]["stage"] = "done"
-        jobs[job_id]["progress"] = 100
+            want_voice = mode == "dub"
+            want_burn = (mode == "dub" and with_subtitles) or (mode == "subtitle" and subtitle_output != "srt")
+            res = tp.process_video(
+                video_path, WORK_DIR / job_id,
+                target_lang=target_lang or "km", want_voice=want_voice, want_burn=want_burn,
+                voice=voice, assemblyai_key=ASSEMBLYAI_API_KEY, progress=progress,
+                base_name=job.get("title") or video_path.stem,
+            )
+
+        job["files"] = {k: str(res[k]) for k in ("video", "srt", "srt_original") if res.get(k)}
+        job["filename"] = job["files"].get("video") or job["files"]["srt"]
+        job["engine"] = res["engine"]
+        job["detected_language"] = res["language"]
+        job["status"] = "completed"
+        job["stage"] = "done"
+        job["progress"] = 100
     except Exception as e:
-        jobs[job_id]["status"] = "error"
-        jobs[job_id]["error"] = str(e)
+        job["status"] = "error"
+        job["error"] = tp.friendly_error(str(e))
+    finally:
+        if local_file:
+            Path(local_file).unlink(missing_ok=True)
 
 
 # ── Endpoints ──────────────────────────────────────────────────────────────────
@@ -488,6 +307,8 @@ def health():
         "youtube_cookies_configured": Path(COOKIES_FILE).exists() and Path(COOKIES_FILE).stat().st_size > 0,
         "pot_provider_configured": bool(POT_PROVIDER_URL),
         "assemblyai_configured": bool(ASSEMBLYAI_API_KEY),
+        "gemini_configured": bool(os.environ.get("GEMINI_API_KEY", "").strip()),
+        "upload_supported": True,
     }
 
 
@@ -585,7 +406,8 @@ def save(req: SaveRequest, background_tasks: BackgroundTasks):
             "preferredquality": "192",
         }]
     else:
-        ydl_opts["format"] = "bv*+ba/b"
+        # use the quality the user picked; _download_with_fallback retries "bv*+ba/b" if it fails
+        ydl_opts["format"] = req.format_id or "bv*+ba/b"
         ydl_opts["merge_output_format"] = "mp4"
 
     jobs[job_id] = {
@@ -611,35 +433,75 @@ def save(req: SaveRequest, background_tasks: BackgroundTasks):
 @app.post("/translate-video")
 def translate_video(req: TranslateVideoRequest):
     """
-    Download a video and produce a Khmer-translated version:
-      mode="subtitle" -> Khmer .srt burned into the video (fast, cheap)
-      mode="dub"      -> original audio replaced with Khmer TTS voice (slower)
-    Poll status with the existing /save-progress/{job_id} and fetch the
-    finished file with the existing /download/{job_id}.
+    Download a video and produce a translated version:
+      mode="subtitle" -> translated subtitles burned into the video (or only the .srt)
+      mode="dub"      -> translated voice synced to each line (+ subtitles if with_subtitles)
+    Poll /save-progress/{job_id}; fetch with /download/{job_id}?file=video|srt|srt_original.
     """
     if req.mode not in ("subtitle", "dub"):
         raise HTTPException(status_code=400, detail="mode must be 'subtitle' or 'dub'")
+    target = req.target_lang or "km"
+    job_id = _new_translate_job(req.url, req.mode, target)
+    threading.Thread(
+        target=run_translate_job,
+        args=(job_id, req.url, req.mode, target, tp.pick_voice(target, req.gender, req.voice),
+              req.subtitle_output or "burn", bool(req.with_subtitles)),
+        daemon=True,
+    ).start()
+    return {"job_id": job_id, "status": "queued", "mode": req.mode}
 
+
+MAX_UPLOAD_MB = int(os.environ.get("MAX_UPLOAD_MB", "1024"))
+
+
+@app.post("/translate-upload")
+async def translate_upload(
+    file: UploadFile = File(...),
+    mode: str = Form("subtitle"),
+    target_lang: str = Form("km"),
+    subtitle_output: str = Form("burn"),
+    gender: str = Form("female"),
+    with_subtitles: bool = Form(True),
+):
+    """Same as /translate-video, but for a video file uploaded from the user's phone/computer."""
+    if mode not in ("subtitle", "dub"):
+        raise HTTPException(status_code=400, detail="mode must be 'subtitle' or 'dub'")
+    name = Path(file.filename or "video.mp4").name
+    ext = Path(name).suffix.lower() or ".mp4"
+    dest = UPLOAD_DIR / f"{uuid.uuid4().hex}{ext}"
+    size = 0
+    with open(dest, "wb") as out:
+        while chunk := await file.read(1 << 20):
+            size += len(chunk)
+            if size > MAX_UPLOAD_MB * 1024 * 1024:
+                out.close()
+                dest.unlink(missing_ok=True)
+                raise HTTPException(status_code=413, detail=f"File is too big (max {MAX_UPLOAD_MB} MB)")
+            out.write(chunk)
+    job_id = _new_translate_job(f"upload:{name}", mode, target_lang)
+    threading.Thread(
+        target=run_translate_job,
+        args=(job_id, None, mode, target_lang, tp.pick_voice(target_lang, gender, None),
+              subtitle_output, with_subtitles, str(dest), Path(name).stem),
+        daemon=True,
+    ).start()
+    return {"job_id": job_id, "status": "queued", "mode": mode}
+
+
+def _new_translate_job(url: str, mode: str, target: str) -> str:
     job_id = str(uuid.uuid4())
     jobs[job_id] = {
         "status": "queued",
         "stage": "queued",
         "progress": 0,
-        "url": req.url,
-        "mode": req.mode,
-        "target_lang": req.target_lang,
+        "url": url,
+        "mode": mode,
+        "target_lang": target,
         "filename": "",
+        "files": {},
         "error": "",
     }
-
-    t = threading.Thread(
-        target=run_translate_job,
-        args=(job_id, req.url, req.mode, req.target_lang, req.voice, req.subtitle_output),
-        daemon=True,
-    )
-    t.start()
-
-    return {"job_id": job_id, "status": "queued", "mode": req.mode}
+    return job_id
 
 
 @app.get("/save-progress/{job_id}")
@@ -650,19 +512,24 @@ def save_progress(job_id: str):
 
 
 @app.get("/download/{job_id}")
-def download_file(job_id: str):
+def download_file(job_id: str, file: Optional[str] = None, inline: bool = False):
+    """file = video | srt | srt_original (translate jobs). Default: the main output."""
     if job_id not in jobs:
         raise HTTPException(status_code=404, detail="Job not found")
     job = jobs[job_id]
     if job.get("status") != "completed":
         raise HTTPException(status_code=409, detail=f"Job is not completed yet (status: {job.get('status')})")
-    file_path = job.get("filename")
+    file_path = (job.get("files") or {}).get(file) if file else job.get("filename")
     if not file_path or not Path(file_path).exists():
         raise HTTPException(status_code=404, detail="Output file no longer exists on the server")
+    p = Path(file_path)
+    media = {".mp4": "video/mp4", ".srt": "text/plain; charset=utf-8", ".mp3": "audio/mpeg"}.get(
+        p.suffix.lower(), "application/octet-stream")
     return FileResponse(
         path=file_path,
-        filename=Path(file_path).name,
-        media_type="application/octet-stream",
+        filename=p.name,
+        media_type=media if inline else "application/octet-stream",
+        content_disposition_type="inline" if inline else "attachment",
     )
 
 
@@ -700,15 +567,11 @@ def trim(req: TrimRequest):
 @app.post("/translate-subtitle")
 def translate_subtitle(req: TranslateSubtitleRequest):
     try:
-        from deep_translator import GoogleTranslator
-        translator = GoogleTranslator(source=req.source_lang, target=req.target_lang)
         MAX_CHUNK = 4500
         text = req.text
-        if len(text) <= MAX_CHUNK:
-            translated = translator.translate(text)
-        else:
-            chunks = [text[i:i + MAX_CHUNK] for i in range(0, len(text), MAX_CHUNK)]
-            translated = " ".join(translator.translate(c) for c in chunks)
+        src = req.source_lang or "auto"
+        chunks = [text[i:i + MAX_CHUNK] for i in range(0, len(text), MAX_CHUNK)] or [""]
+        translated = " ".join(tp._google_call(c, src, req.target_lang) for c in chunks)
 
         return {
             "status": "ok",

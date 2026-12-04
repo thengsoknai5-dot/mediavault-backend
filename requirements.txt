@@ -2,8 +2,7 @@ fastapi
 uvicorn[standard]
 python-multipart
 yt-dlp
-deep-translator
-argostranslate
 bgutil-ytdlp-pot-provider
 requests
 edge-tts
+numpy

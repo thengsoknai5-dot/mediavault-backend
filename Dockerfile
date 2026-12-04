@@ -20,6 +20,6 @@ COPY . .
 # very first build forever, since requirements.txt itself never changes. This
 # step runs after COPY . . so it re-executes on every deploy regardless of
 # cache, always fetching the newest yt-dlp from PyPI.
-RUN pip install --no-cache-dir --upgrade yt-dlp
+RUN pip install --no-cache-dir --upgrade yt-dlp edge-tts
 
 CMD ["python", "main.py"]
