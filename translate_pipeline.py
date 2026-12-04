@@ -187,36 +187,50 @@ def _split_long(start: float, end: float, text: str, words: list[dict],
 def translate_segments(segs: list[dict], target: str, src: str, progress: Progress) -> str:
     """Fills seg['translation'] for every segment. Returns the engine name. Raises on failure."""
     key = os.environ.get("GEMINI_API_KEY", "").strip()
+    gemini_err = ""
     if key:
         try:
             _translate_gemini(segs, target, src, key, progress)
             return "Gemini AI"
         except Exception as e:
+            gemini_err = str(e)
             print(f"[translate] Gemini failed, using Google: {e}", flush=True)
-    _translate_google(segs, target, src)
+    try:
+        _translate_google(segs, target, src)
+    except Exception as e:
+        raise RuntimeError(f"Gemini failed ({gemini_err[:200]}). Then: {e}" if gemini_err else str(e))
     return "Google Translate"
 
 
+_GEMINI_MODELS = [m for m in [os.environ.get("GEMINI_MODEL", "").strip(), "gemini-flash-latest",
+                               "gemini-2.5-flash", "gemini-2.0-flash"] if m]
+
+
 def _gemini_call(prompt: str, key: str) -> str:
-    model = os.environ.get("GEMINI_MODEL", "gemini-flash-latest")
-    req = urllib.request.Request(
-        f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
-        data=json.dumps({"contents": [{"role": "user", "parts": [{"text": prompt}]}],
-                         "generationConfig": {"responseMimeType": "application/json", "temperature": 0.3}}).encode(),
-        headers={"Content-Type": "application/json", "x-goog-api-key": key}, method="POST")
+    body = json.dumps({"contents": [{"role": "user", "parts": [{"text": prompt}]}],
+                       "generationConfig": {"responseMimeType": "application/json", "temperature": 0.3}}).encode()
     last = ""
-    for attempt in range(4):
-        try:
-            with urllib.request.urlopen(req, timeout=180) as r:
-                parts = json.loads(r.read())["candidates"][0]["content"]["parts"]
-            return "".join(p.get("text", "") for p in parts)
-        except urllib.error.HTTPError as e:
-            last = f"HTTP {e.code}: {e.read()[:200]!r}"
-            if e.code in (400, 401, 403, 404):
-                break
-        except Exception as e:
-            last = str(e)
-        time.sleep(3 * (attempt + 1))
+    for model in list(_GEMINI_MODELS):
+        req = urllib.request.Request(
+            f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
+            data=body, headers={"Content-Type": "application/json", "x-goog-api-key": key}, method="POST")
+        for attempt in range(4):
+            try:
+                with urllib.request.urlopen(req, timeout=180) as r:
+                    parts = json.loads(r.read())["candidates"][0]["content"]["parts"]
+                if _GEMINI_MODELS[0] != model:          # remember the model that works
+                    _GEMINI_MODELS.remove(model)
+                    _GEMINI_MODELS.insert(0, model)
+                return "".join(p.get("text", "") for p in parts)
+            except urllib.error.HTTPError as e:
+                last = f"{model}: HTTP {e.code}: {e.read()[:200]!r}"
+                if e.code == 404:
+                    break                               # model name not available -> try the next one
+                if e.code in (400, 401, 403):
+                    raise RuntimeError(f"Gemini key problem: {last}")
+            except Exception as e:
+                last = f"{model}: {e}"
+            time.sleep(3 * (attempt + 1))
     raise RuntimeError(last)
 
 
@@ -271,6 +285,9 @@ def _google_call(text: str, src: str, target: str) -> str:
         except Exception as e:
             last = e
             time.sleep(2 * (attempt + 1))
+    if "429" in str(last):
+        raise RuntimeError("Google Translate is blocking this server (too many requests). Fix: add a free "
+                           "GEMINI_API_KEY in the server's environment variables (Render / Railway).")
     raise RuntimeError(f"Google Translate failed ({last}). Add GEMINI_API_KEY on the server for a reliable translator.")
 
 
