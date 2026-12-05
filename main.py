@@ -254,17 +254,22 @@ def run_translate_job(job_id: str, url: Optional[str], mode: str, target_lang: s
                 job["title"] = title or video_path.stem
             else:
                 progress("downloading", 5)
+                srt_only = mode == "subtitle" and subtitle_output == "srt"
+                h = tp.MAX_HEIGHT or 720
                 ydl_opts = with_cookies({
                     "outtmpl": str(DOWNLOAD_DIR / "%(title).60B [%(id)s].%(ext)s"),
                     "quiet": True,
                     "no_warnings": True,
                     "noplaylist": True,
-                    # 720p is plenty for subtitles and keeps re-encoding fast on a small server
-                    "format": "bv*[height<=720]+ba/b[height<=720]/bv*+ba/b",
-                    "merge_output_format": "mp4",
+                    # .srt only -> sound is enough (much smaller download).
+                    # Otherwise a small video: it is re-encoded at this size anyway.
+                    "format": "ba/b" if srt_only else f"bv*[height<={h}]+ba/b[height<={h}]/bv*+ba/b",
                     "retries": 5,
                     "socket_timeout": 30,
+                    "concurrent_fragment_downloads": 4,
                 })
+                if not srt_only:
+                    ydl_opts["merge_output_format"] = "mp4"
                 info, video_file = _download_with_fallback(url, ydl_opts)
                 video_path = Path(video_file)
                 if not video_path.exists():   # merged output may have a different extension

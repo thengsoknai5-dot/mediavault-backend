@@ -83,17 +83,28 @@ def run_ffmpeg(args: list[str], cwd: Path | None = None, timeout: int = 3600) ->
         raise RuntimeError(f"ffmpeg error: {p.stderr[-600:]}")
 
 
-def media_duration(path: Path) -> float:
+def probe(path: Path) -> tuple[float, bool, int]:
+    """(duration seconds, has audio, video height) from one ffmpeg call."""
     p = subprocess.run(["ffmpeg", "-hide_banner", "-i", str(path)], capture_output=True, text=True,
                        encoding="utf-8", errors="replace")
     m = re.search(r"Duration:\s*(\d+):(\d+):([\d.]+)", p.stderr)
-    return int(m[1]) * 3600 + int(m[2]) * 60 + float(m[3]) if m else 0.0
+    dur = int(m[1]) * 3600 + int(m[2]) * 60 + float(m[3]) if m else 0.0
+    h = re.search(r"Video:.*?\b\d{2,5}x(\d{2,5})\b", p.stderr)
+    return dur, "Audio:" in p.stderr, int(h[1]) if h else 0
+
+
+def media_duration(path: Path) -> float:
+    return probe(path)[0]
 
 
 def has_audio(path: Path) -> bool:
-    p = subprocess.run(["ffmpeg", "-hide_banner", "-i", str(path)], capture_output=True, text=True,
-                       encoding="utf-8", errors="replace")
-    return "Audio:" in p.stderr
+    return probe(path)[1]
+
+
+# Burned-subtitle videos are re-encoded; on a small free server that is the slowest step.
+# 480p + "ultrafast" is about 4x faster than 720p + "veryfast" and still clear on a phone.
+MAX_HEIGHT = int(os.environ.get("VIDEO_HEIGHT", "480"))
+X264_PRESET = os.environ.get("X264_PRESET", "ultrafast")
 
 
 # --------------------------------------------------------------------------- speech to text
@@ -127,13 +138,13 @@ def _transcribe_assemblyai(audio_path: Path, key: str) -> tuple[list[dict], str]
     create.raise_for_status()
     url = f"{base}/transcript/{create.json()['id']}"
     data: dict = {}
-    for _ in range(720):          # up to 1 hour
+    for _ in range(1200):         # up to 1 hour
         data = requests.get(url, headers=headers, timeout=30).json()
         if data.get("status") == "completed":
             break
         if data.get("status") == "error":
             raise RuntimeError(f"AssemblyAI error: {data.get('error')}")
-        time.sleep(5)
+        time.sleep(3)
     else:
         raise RuntimeError("Speech-to-text timed out")
 
@@ -236,16 +247,27 @@ def _discover_gemini_models(key: str) -> None:
     print(f"[gemini] models to try: {_GEMINI_MODELS[:6]}", flush=True)
 
 
+_gemini_no_thinking = True   # "thinking" makes flash models several times slower; not needed for subtitles
+
+
+def _gemini_body(prompt: str) -> bytes:
+    cfg: dict = {"responseMimeType": "application/json", "temperature": 0.3}
+    if _gemini_no_thinking:
+        cfg["thinkingConfig"] = {"thinkingBudget": 0}
+    return json.dumps({"contents": [{"role": "user", "parts": [{"text": prompt}]}],
+                       "generationConfig": cfg}).encode()
+
+
 def _gemini_call(prompt: str, key: str) -> str:
-    body = json.dumps({"contents": [{"role": "user", "parts": [{"text": prompt}]}],
-                       "generationConfig": {"responseMimeType": "application/json", "temperature": 0.3}}).encode()
+    global _gemini_no_thinking
     _discover_gemini_models(key)
     last = ""
     for model in list(_GEMINI_MODELS):
-        req = urllib.request.Request(
-            f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
-            data=body, headers={"Content-Type": "application/json", "x-goog-api-key": key}, method="POST")
         for attempt in range(4):
+            req = urllib.request.Request(
+                f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
+                data=_gemini_body(prompt), headers={"Content-Type": "application/json", "x-goog-api-key": key},
+                method="POST")
             try:
                 with urllib.request.urlopen(req, timeout=180) as r:
                     parts = json.loads(r.read())["candidates"][0]["content"]["parts"]
@@ -262,6 +284,10 @@ def _gemini_call(prompt: str, key: str) -> str:
                     if hint and hint[1] not in _GEMINI_MODELS:
                         _GEMINI_MODELS.insert(_GEMINI_MODELS.index(model) + 1, hint[1])
                     break                               # model name not available -> try the next one
+                if e.code == 400 and _gemini_no_thinking and "thinking" in msg.lower():
+                    _gemini_no_thinking = False         # this model cannot turn thinking off -> send without it
+                    print(f"[gemini] {model} rejects thinkingConfig; retrying without it", flush=True)
+                    continue
                 if e.code in (400, 401, 403):
                     raise RuntimeError(f"Gemini key problem: {last}")
             except Exception as e:
@@ -275,9 +301,14 @@ def _translate_gemini(segs: list[dict], target: str, src: str, key: str, progres
     context = " ".join(s["text"] for s in segs)[:6000]
     khmer_rule = ("Use correct modern Cambodian Khmer spelling and natural spoken Khmer (not word-by-word "
                   "machine Khmer). Pick pronouns (ខ្ញុំ/យើង/អ្នក/បង/អូន) that fit the speaker.") if target == "km" else ""
-    for i in range(0, len(segs), 40):
-        chunk = segs[i:i + 40]
-        prev = "\n".join(f"- {s['text']} => {s['translation']}" for s in segs[max(0, i - 4):i]) or "(start)"
+    size = 60
+    starts = list(range(0, len(segs), size))
+    done = 0
+
+    def one_chunk(i: int) -> None:
+        nonlocal done
+        chunk = segs[i:i + size]
+        prev = "\n".join(f"- {s['text']}" for s in segs[max(0, i - 4):i]) or "(start)"
         lines = "\n".join(f"{i + j + 1}. {s['text']}" for j, s in enumerate(chunk))
         prompt = f"""You are a professional subtitle translator and native {name} speaker.
 Translate these video subtitle lines (spoken language code: {src}) into {name}.
@@ -287,7 +318,7 @@ Translate these video subtitle lines (spoken language code: {src}) into {name}.
 
 Video context: {context}
 
-Already translated:
+Lines just before these (for context only, do not translate):
 {prev}
 
 Translate:
@@ -304,7 +335,14 @@ Return ONLY JSON: {{"lines": [{{"n": <number>, "t": "<translation>"}}]}}"""
                 missing.append(s)
         if missing:
             _translate_google(missing, target, src)
-        progress("translating", 60 + int(15 * (i + len(chunk)) / len(segs)))
+        done += len(chunk)
+        progress("translating", 60 + int(15 * done / len(segs)))
+
+    # chunks are sent to Gemini at the same time instead of one after another
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(max_workers=min(4, len(starts))) as pool:
+        for f in [pool.submit(one_chunk, i) for i in starts]:
+            f.result()      # re-raise any error -> caller falls back to Google
 
 
 def _google_call(text: str, src: str, target: str) -> str:
@@ -439,7 +477,7 @@ def make_voice_track(segs: list[dict], voice: str, work: Path, total: float, pro
         progress("generating_speech", 75 + int(12 * done / len(segs)))
 
     async def all_clips():
-        sem = asyncio.Semaphore(4)
+        sem = asyncio.Semaphore(8)
         await asyncio.gather(*(speak(i, (s.get("translation") or "").strip(), sem) for i, s in enumerate(segs)))
 
     asyncio.run(all_clips())
@@ -447,16 +485,26 @@ def make_voice_track(segs: list[dict], voice: str, work: Path, total: float, pro
     if made < max(1, len(segs) // 2):
         raise RuntimeError(f"Voice service failed ({made}/{len(segs)} lines). Please try again.")
 
-    track = np.zeros(int((total + 5) * TTS_RATE), dtype=np.float32)
-    for i, s in enumerate(segs):
+    def load(i: int):
         clip = clips / f"{i:05}.mp3"
         if not clip.exists():
-            continue
+            return None
         nxt = segs[i + 1]["start"] if i + 1 < len(segs) else total
-        slot = max(0.4, nxt - s["start"] - 0.05)       # may use the gap before the next line
+        slot = max(0.4, nxt - segs[i]["start"] - 0.05)  # may use the gap before the next line
         pcm = _decode(clip)
         if len(pcm) / TTS_RATE > slot:
             pcm = _decode(clip, min(1.6, len(pcm) / TTS_RATE / slot))   # speed up a little to fit
+        return slot, pcm
+
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(max_workers=4) as pool:      # decode clips in parallel
+        loaded = list(pool.map(load, range(len(segs))))
+
+    track = np.zeros(int((total + 5) * TTS_RATE), dtype=np.float32)
+    for s, item in zip(segs, loaded):
+        if item is None:
+            continue
+        slot, pcm = item
         limit = int((slot + 0.25) * TTS_RATE)
         if len(pcm) > limit:
             pcm = pcm[:limit].copy()
@@ -488,8 +536,11 @@ def render(video: Path, work: Path, out_name: str, srt: Path | None, voice: Path
             shutil.copy2(f, work / "fonts" / f.name)
         style = (f"FontName={SUB_FONT},FontSize=20,Bold=1,PrimaryColour=&H00FFFFFF,OutlineColour=&H00000000,"
                  "BorderStyle=1,Outline=2,Shadow=1,MarginV=28")
-        args += ["-vf", f"subtitles={srt.name}:fontsdir=fonts:shaping=complex:force_style='{style}'",
-                 "-c:v", "libx264", "-preset", "veryfast", "-crf", "23", "-pix_fmt", "yuv420p"]
+        height = probe(video)[2]
+        scale = f"scale=-2:{MAX_HEIGHT}," if MAX_HEIGHT and height > MAX_HEIGHT else ""
+        args += ["-vf", f"{scale}subtitles={srt.name}:fontsdir=fonts:shaping=complex:force_style='{style}'",
+                 "-c:v", "libx264", "-preset", X264_PRESET, "-crf", "24", "-pix_fmt", "yuv420p",
+                 "-threads", "0"]
     else:
         args += ["-c:v", "copy"]
     if voice:
@@ -509,9 +560,9 @@ def process_video(video: Path, work: Path, *, target_lang: str, want_voice: bool
                   voice: str, assemblyai_key: str, progress: Progress, base_name: str) -> dict:
     """Returns {"video": Path|None, "srt": Path, "srt_original": Path, "engine": str, "language": str}."""
     work.mkdir(parents=True, exist_ok=True)
-    if not has_audio(video):
+    total, audio_ok, _ = probe(video)
+    if not audio_ok:
         raise RuntimeError("This video has no sound, so there is nothing to translate.")
-    total = media_duration(video)
 
     progress("extracting_audio", 32)
     audio = work / "audio.mp3"
